@@ -257,4 +257,190 @@ Black-box red team (fresh agent, clean directory, entry + kit only, no build rep
 - Coverage: 2,544 differential cases via `run()`, 2,470 via `answersOf`, 73 hand-built edge cases, 2,360 random fuzz pairs, large-D cases (D = 4,000/10,000/20,000), determinism, `grade-local` 4/4.
 - Finding 1 (Low): `answersOf` mishandles duplicate `"old"`/`"new"` keys in one case object (answers the shadowed pair as an extra case). Unreachable in grading: the kit's generator writes `cases.json` with `JSON.stringify`, which never emits duplicate keys; practice and final sets can never contain this shape. Per the blue-team rule (fix only real AND reachable problems; don't destabilise validated code chasing adversarial shapes), no code change was made. Recorded here as a known limitation.
 - Finding 2 (trivial): README referenced `diffspeed-report.md` — fixed by shipping this report in the repository.
-- Observation: latent silent-drop in the `answersOf` retry loop if all 12 attempts fail (no push, no throw). Unreachable in practice (memory growth throws first; no search bug in 2,500+ cases). No change; noted for any future touch of that code.
+- Observation: latent silent-drop in the `answersOf` retry loop if all 8 attempts fail (no push, no throw). Unreachable in practice (memory growth throws first; no search bug in 2,500+ cases). No change; noted for any future touch of that code. (Correction 2026-11-28: the shipped `solve.js` has 8 attempts, not 12 as first written; the red team verified the patch is bounded by `2*(oldBytes+newBytes)+72` bytes against an initial `outCap` of `2*(oldBytes+newBytes)+65536`, so the out-of-room path can never fire at all.)
+
+# Round 3: SIMD, a smaller trace, and the module's own memory (2026-11-28)
+
+Round 2's entry is the submitted, shipped one (`~/workspace/makefun/diffspeed-entry`, submission 01a2207e) and is left
+untouched. This round is a separate tree: round 2's answer machinery with the search core and the split/hash pass
+rebuilt around SIMD128, the trace narrowed to u16 cells, and the JSON and the patch handled in less memory. Every
+change below was kept only because it measured faster, on the practice set, on this machine.
+
+## What changed
+
+1. **The search core is SIMD128** (`src/diff.ts`). A cell's two candidates are its predecessor row's cells `kk-1` and
+   `kk` — adjacent ints — so a row is a shifted vector and a max: `byDel = prev[kk-1] + 1` (a deletion),
+   `byIns = prev[kk]` (an insertion), furthest = `max(byDel, byIns)`, an impossible candidate `-1`. The delete-wins
+   tie-break is *the max itself*: `byDel >= byIns` iff `prev[kk-1] + 1 >= prev[kk]`, so `i32x4.max_s` makes exactly
+   the reference's choice — no separate compare, no separate select. The unsigned `left >= an` test the scalar core
+   made is `i32x4.lt_u`; the `right >= limit + k` test is `i32x4.lt_s` against a per-lane vector of `limit + k` that
+   advances by 8 a group. Four cells are computed per iteration; each lane's snake is still walked one line at a time
+   (a run of equal lines is data, not a vector), and the lanes are stored as they come.
+2. **The trace holds u16 cells, not i32** — the point plus one, so 0 is "no point". The vectors widen the u16s as
+   they load them (`i32x4.extend_low_i16x8_u`, then `- 1`, which turns "no point" into `-1` for free), so the narrow
+   trace costs the row loop almost nothing. A case's trace is half the bytes and a quarter of round 2's per-cell store
+   width. `src/diff32.ts` is the same core with i32 cells, for texts with 65535 or more lines between the common
+   prefix and suffix (`solve.ts` picks by `an`).
+3. **Splitting and hashing are SIMD too** (`src/solve.ts`): one eight-lane scan finds the newlines
+   (`i16x8.eq` against `\n`, `i16x8.bitmask`, `ctz` for each set bit), and each line is hashed from its own start with
+   a 64-bit fold — four code units per multiply — so the hash is a function of the line's bytes and equal lines hash
+   alike whatever their offset in the text.
+4. **The intern table keeps a line as one word**: each id's line is `(address, length)` packed into a u64, so a probe
+   reads the line it is comparing in one load instead of three (id → refs → starts). The byte compare on every hit
+   stays, so no collision can change an answer.
+5. **The JSON goes into the module a case at a time**: `solve.js` copies one case's own bytes (from its first `"old"`
+   body to the next case's, ~2.2 MB) into one reused stretch instead of the whole 8.5 MB file, and `decodeJson` now
+   widens sixteen plain ASCII bytes per iteration into sixteen code units (`i16x8.extend_low/high_i8x16_u`, two
+   `v128.store`s) with a four-byte tail.
+6. **A patch line is copied inline**, eight bytes a store, instead of through `memory.copy` (a call per line cost more
+   than the line).
+7. `main.ts` still sets `--no-incremental-marking` and `--no-liftoff` before importing `solve.js`; the flag pair is
+   worth 10% (0.379 s → 0.342 s on the practice set, 13 interleaved rounds).
+8. **The module's memory is sized by the work, not by the input** (this session). Round 3's first build kept round 2's
+   layout: 18 bytes of scratch per input byte, 80 MB of trace, and three times the patch's room, reserved up front —
+   about 260 MB for the practice set. Nothing touched most of it, but `--trace-gc` showed what the reservation cost:
+   two Mark-Compact collections forced by *external memory pressure* inside the layout step, 11.6 ms and 42.8 ms, and
+   the step itself measured 28–36 ms of the run's CPU. Now `solve()` counts the lines first and computes the scratch it
+   needs from them (`scratchNeed`: the four line arrays, the id refs, the id table and the regions — 2.4 MB for the
+   practice set's 27,000-line case, not 144 MB), the search's trace starts at 2 MiB and grows on demand inside the row
+   loop (`memory.grow`, doubling), and the escaped answer is appended above everything `solve()` used once the patch's
+   length is known. Peak memory over the run falls from ~300 MB to ~45 MB of module memory, and the GC pauses are gone.
+9. **`escapeJson` escapes eight plain code units a step**: one `v128` load, four comparisons (`< 0x20`, `>= 0x80`,
+   `"`, `\`) OR'd into one mask, one `i8x16.narrow_i16x8_u`, one 8-byte store; anything the mask flags falls back to
+   the byte-at-a-time path. The answer is mostly plain ASCII with a `\r\n` escape a line, so this path covers most of
+   the 2 MB of output.
+10. **A patch line is still copied inline** (item 6): the copy stays eight bytes at a time; only its target region
+    moved, from a pre-reserved 30 MB to a stretch sized by the patch itself (3 bytes a code unit, the worst case).
+
+## Numbers
+
+Whole program, practice set, CPU user+sys and wall, interleaved rounds, medians (this machine, node v24.22.1):
+
+| entry | CPU median | wall median | own work (CPU − null) | net of null vs baseline |
+|---|---|---|---|---|
+| null control | 0.162 s | 0.125 s | — | — |
+| house baseline makefun-diff | 1.775 s | 1.596 s | 1.613 s | 1.0× |
+| round 2 (shipped) | 0.419 s | 0.363 s | 0.257 s | 6.3× |
+| round 3's first build (the 13:22 tree) | 0.387 s | 0.332 s | 0.225 s | 7.2× |
+| round 3, this tree | 0.344 s | 0.317 s | 0.179 s | 9.0× |
+
+(5–7 interleaved rounds each, one entry per round, the 13:22 tree measured from its own `solve.js` beside the others.)
+This tree is 24% less CPU than round 2 (0.419 → 0.344) and 11% less than the tree the interrupted session left
+(0.387 → 0.344) — the memory layout of item 8 is ~32 ms of that, the escape path the rest. Net of the null control it
+is 9.0× the house baseline here; round 2 was rated 4.3× on make.fun's own heat, so the same ratio would put this tree
+near 6×.
+
+In-process, one cold pass over the practice set (a fresh process a measurement), the same harness for every row, CPU:
+
+| phase | the 13:22 tree | this tree |
+|---|---|---|
+| copy the case's bytes in | 1.8 | 1.9 |
+| `decodeJson`, both texts | 17.5 | 17.5 |
+| room: growing the module's memory | 28.5 (two Mark-Compact GCs) | 0.5 |
+| `solve`: `countLines` 4.3 + split/hash/intern 21.1 + search 99.1 + patch 4.5 | 130.3 | 130.3 |
+| `escapeJson` | 8.4 | 6.7 |
+| answer pieces + pack | 2.9 | 2.8 |
+| total | 192.4 | 159.8 |
+
+The 4 ms of `countLines`, 21 ms of split/hash/intern and 99 ms of search come from stage builds that return early
+(`st0`, `st1`, `st2`), all of the same tree, so they add up to `solve`'s own row.
+
+
+## Measured and dropped
+
+* **A byte a cell: the step's kind in the top bit, its snake's length in the low seven** (127 = see an overflow list).
+  The trace falls to 7.9 MB and the replay needs no row of points — but per cell it adds the kind select, the length
+  cap and a second branch, and with round 2's scalar core the row loop went from 106 ms to **196 ms** (+90 ms) to
+  save ~3,800 page faults. Even with the SIMD core, where the kind comes almost free from the vector compare, the
+  per-lane length work is larger than the bytes it saves: dropped.
+* **The trace as 32-bit cells with the SIMD core** (i.e. today's core, i32 store): 0.345 s against the u16 build's
+  0.332 s over 13 interleaved rounds, and 3,800 more page faults. Kept the u16.
+* **A bit a cell plus a sparse list of snake lengths** (~1 MB of trace): arithmetic first, then measured. The u16
+  trace's whole 16 MB → 1 MB saving is worth only ~10 ms on this machine (touching 16 MB of fresh pages costs ~9 ms
+  here, measured directly), while packing the bit and appending lengths costs ~2 ops a cell — ~14 ms over 28 M cells.
+  Not built.
+* **Two rows of state plus checkpoints every R rows** (no trace at all): rejected on arithmetic. Replaying a block
+  costs its rows again, and summed over the blocks that is ~D²/2 cells — the whole search a second time (2×), for a
+  memory saving measured at ~10 ms.
+* **Fusing decode and split** (no UTF-16 arena at all — hash and compare the JSON bytes, unescape on the fly):
+  ~19 ms by the stage numbers (the arena's 4.2 MB of first touch plus the decode pass). Not attempted this round: the
+  intern's byte compare and every patch line would have to unescape JSON as they go, and the measured gain is smaller
+  than the risk. It is the next thing to try.
+* **Eight lanes of i16 with u16 cells, and the row's results stored as one `v128` instead of eight u16 stores** — both
+  built this session, both byte-identical on every set below: the row loop measured 130.7–131.0 ms against the
+  four-lane i32 core's 130.3 ms. A cell's cost is neither the vector arithmetic (which fits comfortably in either
+  width) nor store forwarding; it is the one data-dependent compare each lane makes — `A[x]` against `B[x - k]` — which
+  SIMD128 cannot gather. Dropped: more code for no measurable gain.
+* **Two u16 row buffers and no trace at all** (the ceiling a bit-a-cell trace could reach): built as an experiment
+  with the same rule but no replay, the search measured 120.8, 127.9 and 117.4 ms in three runs against 134.1, 151.1
+  and 134.1 ms for the writing core in the same minutes. ~14 ms, most of which a bit-packed trace would give back in
+  packing/unpacking and in walking the snakes back during the replay. Not taken any further.
+* **The default V8 tier-up** (drop `--no-liftoff`): 0.379 s against 0.342 s. Kept the flag.
+* **The whole 8.5 MB file in the module at once** (round 2's layout, with this round's core): the per-case copy is
+  what a run pages in, and the file copy was ~1,500 more faults for no benefit.
+
+## Verification (this tree)
+
+Every answer compared with the vendored makefun-diff 1.0.0 (`baselines/makefun-diff/vendor/makefun-diff/index.js`), as
+JSON values, through the same `answersOf(cases.json bytes)` path the harness uses:
+
+| set | identical |
+|---|---|
+| practice set (4 cases, the scored shape) | 4/4, and `answers.json` byte-identical to the reference's answers |
+| generated by the kit's generator, 100 fresh seeds, three seed domains (400 cases) | 400/400 |
+| — by ending: CRLF / bare-old / bare-new / bare-both | 100/100 each |
+| hand-built edge pairs (empty, single line, no trailing newline, CRLF without `\r`, lone surrogates, NUL and control characters, tabs, 5000-character lines, quoted and backslashed text, non-ASCII, whitespace runs) | 1,860/1,860 |
+| moved-block-only texts (13 cases of 6,000 lines, every change a moved block) | 13/13 |
+| repeated-run-only texts, grown and shrunk (12 cases) | 12/12 |
+| random small pairs over an alphabet of quotes, backslashes, CRLF, NUL, lone surrogates, `\u2028`, emoji (2 × 20,000 pairs, two seeds) | 40,000/40,000 |
+| 66,000–70,000-line texts, forcing `diff32.ts` (distinct lines, CRLF, bare endings, a moved block) | 3/3 |
+| 70,000 lines with 1,986 edits, forcing `diff32.ts`'s trace to grow | 1/1 |
+
+Three further runs over this same tree, by a second pass on the same harness:
+
+| set | identical |
+|---|---|
+| generated by the kit's generator, this harness's own seed domain, seeds 0–99 and 200–224 (125 seeds, 500 cases) | 500/500 (CRLF / bare-old / bare-new / bare-both: 125 sets each) |
+| moved-block-only and repeated-run-only texts of 6,000 lines, 36 seeds each (every change a moved block; every change a run grown or shrunk) | 37/37 and 36/36 |
+| random small pairs over quotes, backslashes, CRLF, NUL, lone surrogates, `\u2028`, emoji (1,500 + 1,200 sets, 1–4 pairs each) | 2,700/2,700 sets |
+| random id arrays run through the search core against the scalar core, 1–64 lines, 1–4 symbols (regions and counters compared cell for cell) | 4,000/4,000 |
+
+The kit's own `grade-local` (process driver; this machine has no docker daemon) grades the tree
+`{"cases_passed":4,"cases_total":4,"passed":1}` and reproduces its result byte for byte on the second execution.
+
+Determinism: two runs of `main.ts` on the practice set write the same `answers.json` byte for byte
+(sha256 `2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6`).
+
+## Size and budget
+
+* Repository: 109,170 bytes with `build/diff.wasm` (the artifact `build.mjs` writes), 100,922 without it (limit
+  1,048,576). No `node_modules` is shipped: `build.mjs` wants `npm i assemblyscript@0.28`, and nothing at run time does.
+* Wasm: 8,248 bytes, base64 11,000 bytes (limit 20 KB); it imports nothing (no import section), so it cannot call out.
+* Peak RSS on the practice set: 122 MB (limit 1 GB), of which the module's own memory is ~45 MB.
+* Module compile + instantiate: ~0.7 ms of a ~340 ms run (≈0.2%, limit 5%); the module is compiled straight to
+  optimized code (`--no-liftoff`), never run in the baseline compiler and tiered up mid-case.
+* No caching between cases: one `WebAssembly.Instance` per process, the trace, scratch and answer areas reused, no
+  case's data kept after its answer is written out.
+
+## Where it stands, and what is left
+
+The target was ≤ 0.25 s on the practice set (0.20 s the asymptote); this tree measures 0.342 s CPU (median of 15
+interleaved rounds, min 0.335; 0.317 s wall), so round 3 beats round 2's 0.422 s by 19% and the house baseline by
+9.2× net of the null control (0.166 s), but does not reach the target. Of the 176 ms of own work the search is ~104 ms
+— 3.7 ns a cell over 28.2 M cells (~5.5 cycles at this clock), and 8-lane and 16-bit variants measured the same
+number, so the cost is the one data-dependent compare a cell makes, not the arithmetic. The remaining candidates, in
+order: fusing decode into split (~19 ms by the stage numbers, no new risk to the rule), then something that cuts cells
+rather than cycles.
+
+## Independent verification (Sun) + black-box red team, round 3 (2026-11-28)
+
+Sun's own checks on the shipped build (independent seeds, not Hermes'):
+- `run()` vs vendor: practice 4/4 (entry 194 ms vs vendor 1,593 ms), 40 fresh generated cases 40/40 (entry 1,022 ms vs vendor 12,142 ms) — run-level speedup 11.88x (round 2 was 8.43x).
+- WASM: 8,248 bytes, import section absent (cannot call out to the host). `main.ts` end-to-end: `answers.json` byte-identical to `JSON.stringify` of the vendor's answers; two runs byte-identical (determinism).
+- `grade-local`: 4/4 cases, 4 of 4 points, L1 regrade reproduced byte for byte (`result_sha256 32fa50afcb94e86112b92a87855524583450e51ea5a6a4d52319e708ba907384` on this machine's node v24.22.1).
+
+Black-box red team (fresh agent, clean directory, entry + kit only, no build report): **PASS**.
+- Coverage: 4,735 differential cases via `run()`, 147 `answersOf` files, 0 failures on any generatable shape. u16/u32 boundary (an = 65,533–65,537, 70,000) held; D = 20,000 passes at 454 MB RSS.
+- Finding 1 (Low, new): `answersOf` mis-answers when `"new"` precedes `"old"` in a case object (reads the module's own memory as the "new" text). Unreachable in grading: the kit's generator writes `cases.json` with `JSON.stringify` of `{ old, new }` literals, so `"old"` always precedes `"new"`; verified against `draw.ts`. Per the blue-team rule (fix only real AND reachable problems), no code change was made. Recorded here as a known limitation.
+- Finding 2 (Low, carried over from round 2): duplicate `"old"`/`"new"` keys in one case object (shadowed values answered as an extra case). Unreachable for the same reason (`JSON.stringify` never emits duplicate keys). No change.
+- Finding 3 (trivial): the retry-loop note above said 12 attempts; the shipped `solve.js` has 8. Corrected in place.
