@@ -32,10 +32,22 @@ function hex4(p: i32): i32 {
  * that needs thought — an escape, a quote, a non-ASCII sequence — is taken one at a time.
  */
 export function decodeJson(src: i32, len: i32, dst: i32): i32 {
+  const QUOTEV: v128 = i8x16.splat(<i8>QUOTE);
+  const BSV: v128 = i8x16.splat(<i8>BACKSLASH);
   let i: i32 = 0;
   let o: i32 = 0;
   while (i < len) {
-    // Fast run: four ASCII bytes, none a quote or a backslash, widened to four UTF-16 code units.
+    // Fast run: sixteen plain ASCII bytes, none a quote or a backslash, widened to sixteen code units.
+    while (i + 16 <= len) {
+      const v: v128 = v128.load(src + i);
+      const special: i32 = i8x16.bitmask(v) | i8x16.bitmask(i8x16.eq(v, QUOTEV)) | i8x16.bitmask(i8x16.eq(v, BSV));
+      if (special != 0) break;
+      v128.store(dst + (o << 1), i16x8.extend_low_i8x16_u(v));
+      v128.store(dst + (o << 1) + 16, i16x8.extend_high_i8x16_u(v));
+      i += 16;
+      o += 16;
+    }
+    // Four plain ASCII bytes, the run's tail.
     while (i + 4 <= len) {
       const v: u32 = load<u32>(src + i);
       if ((v & 0x80808080) != 0) break;
@@ -129,9 +141,26 @@ function escapeUnit(p: i32, v: i32): i32 {
  * the bytes written. The caller's room must be six bytes a unit at worst — only a control character takes six.
  */
 export function escapeJson(src: i32, units: i32, dst: i32): i32 {
+  const C20: v128 = i16x8.splat(0x20);
+  const C80: v128 = i16x8.splat(0x80);
+  const QV: v128 = i16x8.splat(<i16>QUOTE);
+  const BV: v128 = i16x8.splat(<i16>BACKSLASH);
   let i: i32 = 0;
   let o: i32 = 0;
   while (i < units) {
+    // Eight plain units at a time: none a control, a quote, a backslash or past ASCII, so each is its own byte.
+    while (i + 8 <= units) {
+      const v: v128 = v128.load(src + (i << 1));
+      const special: v128 = v128.or(
+        v128.or(i16x8.lt_u(v, C20), i16x8.ge_u(v, C80)),
+        v128.or(i16x8.eq(v, QV), i16x8.eq(v, BV)),
+      );
+      if (i16x8.bitmask(special) != 0) break;
+      store<u64>(dst + o, i64x2.extract_lane(i8x16.narrow_i16x8_u(v, v), 0));
+      i += 8;
+      o += 8;
+    }
+    if (i >= units) break;
     const c: i32 = load<u16>(src + (i << 1));
     if (c < 0x80) {
       i++;
