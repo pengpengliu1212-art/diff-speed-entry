@@ -15,7 +15,21 @@ The answer is byte-identical to the reference on every case tested (see `diffspe
 cases drawn from the kit's own generator with 100 fresh seeds (100 cases of each ending shape), 1,860 hand-made pairs
 (empty texts, no trailing newline, CRLF, lone surrogates, NUL bytes, quotes and backslashes, 5000-character lines,
 duplicate-heavy texts), 25 cases built to be nothing but moved blocks or repeated runs grown and shrunk, 40,000 random
-small pairs over an alphabet of escapes and non-ASCII, and four 66,000-70,000-line texts that force the 32-bit core.
+small pairs over an alphabet of escapes and non-ASCII, and the 32-bit core, checked on cases whose trimmed middle
+spans 65,535 lines or more (D=9 to 1,986, plus the black-box red team's runaway repro, now answered in 35 ms).
+
+## Round 4: native AVX2, with the wasm kept as the fallback
+
+The whole answer — decode, split, hash, intern, search, replay, patch, JSON escape — also exists as a C++ N-API 8
+module (`native/diffcore.cpp`), compiled `-O3 -mavx2 -mbmi -mbmi2 -mpopcnt`, stripped to 35 KB, and inlined into
+`solve.js` as base64. It is written to a writable directory at first use (`os.tmpdir()`, then the answer directory,
+then `/output`) and required from there; a CPU without AVX2+BMI2+POPCNT gets `usable:false`, an unloadable or
+mis-answering module is dropped, and in every one of those cases the round-3 wasm module in `solve-wasm.js` answers
+instead — same answers, no writable place needed. Measured on this machine: 0.327 s CPU against round 3's 0.342 s (own
+work 0.125 s against 0.140 s). The search itself did not get faster (96.8 ms either way): with 0.004 snake steps a cell
+its cost is two data-dependent loads, not arithmetic, and neither wider vectors nor native code touch that. See
+`diffspeed-report.md`, round 4.
+
 
 ## How it works
 
@@ -66,32 +80,40 @@ medians of interleaved runs on this 4-core machine (node v24.22.1):
 
 | entry | CPU time | vs baseline | net of the null control |
 | --- | --- | --- | --- |
-| do-nothing node entry (the null control) | 0.162 s | — | — |
-| `baselines/makefun-diff` (house baseline, in the kit) | 1.775 s | 1.00x | 1.613 s |
-| round 2's entry (the submitted one) | 0.419 s | 4.2x | 0.258 s, 6.3x |
-| this entry | 0.344 s | **5.2x** | 0.179 s, **9.0x** |
+| do-nothing node entry (the null control) | 0.202 s | — | — |
+| `baselines/makefun-diff` (house baseline, in the kit) | 1.740 s | 1.00x | 1.538 s |
+| round 2's entry | 0.419 s | 4.2x | 0.258 s, 6.3x |
+| round 3's entry (wasm, submitted) | 0.342 s | 5.1x | 0.140 s, 11.0x |
+| this entry (native AVX2, wasm fallback) | 0.327 s | **5.3x** | 0.125 s, **12.3x** |
 
-Wall clock runs a little below the CPU time (the interpreter's own helper threads count in CPU): this entry's median
-wall time is 0.317 s. Where a run's own CPU goes (in-process, one cold pass, medians): the case's bytes copied in and
-decoded 0.020 s, split/hash/intern 0.025 s, the search 0.099 s, the patch 0.005 s, its JSON escaping 0.007 s, the
-output pieces 0.003 s. The kit's scorer answers `{passed: 1, cases_passed: 4, cases_total: 4}` on the practice set, and
-two runs write the same `answers.json` byte for byte (sha256 `2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6`).
+Read the numbers as this machine's: the null control moves between 0.166 s and 0.202 s across sessions, and the ratios
+above were measured in one interleaved session (five rounds, first dropped). Where a run's own CPU goes, in-process
+(round 4, timers compiled into a scratch build of the same source): the two texts decoded 15.0 ms, newline scan, hash
+and intern 16.0 ms, the search 96.8 ms, the patch 2.3 ms, its JSON escaping 3.5 ms, the file's key scan 7.2 ms. The
+search is 28.15 M cells at 3.4 ns a cell with 0.004 equal lines walked per cell — two data-dependent loads a cell, which
+neither AVX2 nor native code makes cheaper. The kit's scorer answers `{passed: 1, cases_passed: 4, cases_total: 4}` on
+the practice set, and two runs write the same `answers.json` byte for byte (sha256
+`2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6`, the same file round 3 writes).
 
 
 ## Repository
 
-    solve.js        the entry: run(input) and answersOf(cases.json bytes), with the wasm module inlined as base64
-    main.ts         the program the harness runs: cases.json's bytes in, answers.json out
-    src/solve.ts    the AssemblyScript source of the module: split, intern, search, patch
-    src/diff.ts     the search core, SIMD128 and u16 cells (AssemblyScript), imported by src/solve.ts
-    src/diff32.ts   the same core with 32-bit cells, for texts of 65,535 lines or more
-    src/json.ts     the JSON in and out of the module: decodeJson, escapeJson
-    build.mjs       compiles src/solve.ts and inlines the module into solve.js
-    LICENSE         MIT
+    solve.js              the entry: run(input) and answersOf(cases.json bytes), native module inlined as base64
+    solve-wasm.js         round 3's module and its shell: the fallback, wasm inlined as base64
+    main.ts               the program the harness runs: cases.json's bytes in, answers.json out
+    native/diffcore.cpp   the native core: JSON in and out, split/hash/intern, the search, the patch
+    native/build.sh       g++ -O3 -mavx2 -mbmi -mbmi2 -mpopcnt -fPIC -shared, then strip
+    src/solve.ts          the AssemblyScript source of the fallback module: split, intern, search, patch
+    src/diff.ts           its search core, SIMD128 and u16 cells
+    src/diff32.ts         the same core with 32-bit cells, for texts of 65,535 lines or more
+    src/json.ts           the fallback's JSON in and out: decodeJson, escapeJson
+    build.mjs             builds native/diffcore.node and inlines it into solve.js
+    LICENSE               MIT
     diffspeed-report.md   build report: design, what was tried, verification, timings
 
-`build.mjs` runs `asc src/solve.ts --outFile build/diff.wasm --optimize --noAssert --runtime stub --enable simd --use
-abort=` (AssemblyScript 0.28, `npm i assemblyscript@0.28`) and base64s the module into the `WASM_B64` constant. Nothing
-is installed or fetched when the entry runs.
+`build.mjs` runs `native/build.sh` and base64s `native/diffcore.node` into the `NATIVE_B64` constant. The fallback's
+wasm came from `asc src/solve.ts --outFile build/diff.wasm --optimize --noAssert --runtime stub --enable simd --use
+abort=` (AssemblyScript 0.28, `npm i assemblyscript@0.28`) and is left as it is. Nothing is installed or fetched when
+the entry runs.
 
 MIT, see `LICENSE`.
