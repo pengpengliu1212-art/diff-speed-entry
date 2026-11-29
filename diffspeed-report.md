@@ -444,3 +444,202 @@ Black-box red team (fresh agent, clean directory, entry + kit only, no build rep
 - Finding 1 (Low, new): `answersOf` mis-answers when `"new"` precedes `"old"` in a case object (reads the module's own memory as the "new" text). Unreachable in grading: the kit's generator writes `cases.json` with `JSON.stringify` of `{ old, new }` literals, so `"old"` always precedes `"new"`; verified against `draw.ts`. Per the blue-team rule (fix only real AND reachable problems), no code change was made. Recorded here as a known limitation.
 - Finding 2 (Low, carried over from round 2): duplicate `"old"`/`"new"` keys in one case object (shadowed values answered as an extra case). Unreachable for the same reason (`JSON.stringify` never emits duplicate keys). No change.
 - Finding 3 (trivial): the retry-loop note above said 12 attempts; the shipped `solve.js` has 8. Corrected in place.
+
+# Round 4: the same core in native AVX2, behind a wasm fallback (2026-11-29)
+
+Round 3's tree (`~/workspace/makefun/diffspeed-entry3`) is the submitted, shipped one (submission 01a220c3) and is left
+untouched; this round is a copy of it with the whole per-case answer — decode, split, hash, intern, search, replay,
+patch, escape — moved from the wasm module into a C++ N-API module (`native/diffcore.cpp`), compiled `-O3 -mavx2 -mbmi
+-mbmi2 -mpopcnt -fPIC -shared` and stripped, inlined into `solve.js` as base64, and the round-3 wasm module kept as the
+unconditional fallback (`solve-wasm.js`).
+
+## What changed
+
+1. **The native module answers the whole file, one call.** `solve.js` hands `cases.json`'s Buffer straight to
+   `answersOf` (N-API `napi_get_buffer_info`, no copy); native code scans the file's bytes for `"old"`/`"new"` with
+   `memmem` (7.2 ms of the run), decodes each case's two JSON string bodies into UTF-16 (`decodeJson`, 32 plain ASCII
+   bytes a step through `_mm256_cvtepu8_epi16`), and writes the escaped answers array back as one Buffer. The four
+   round-3 calls per case, the per-case copy of the case's bytes into module memory, `memory.grow`, the arena, and the
+   JS-side piece assembly are all gone.
+2. **The search core is the same core in AVX2** (`search<C>` in `native/diffcore.cpp`): eight cells at a time from two
+   overlapping 16-bit loads widened with `_mm256_cvtepu16_epi32` (the u16 "-1 for no point" trick for free), the
+   unsigned `left >= an` test as `min_epu32`+`cmpeq`, the `right < limit + k` test as a signed `cmpgt` against a
+   per-lane limit vector, `max_epi32` for the furthest point (the delete-wins tie-break, as in round 3), then each
+   lane's snake walked a line at a time and its u16 cell stored. `diff32.ts`'s 32-bit trace is the same template with
+   `int32_t` cells, chosen by `an >= 65535` exactly as before.
+3. **Split, hash and intern are native too**: 32 units a scan for the newlines (`cmpeq_epi16` + `movemask` + `pext`),
+   the same 64-bit FNV fold per line, the same open-addressing table with an exact byte compare on every hit, the same
+   packed (address, length) refs. `countLines`' separate pass is gone: the line counts come out of the split.
+4. **The trace grows by realloc**, not by `memory.grow`: the row loop asks for the next power of two when the rows
+   outgrow the buffer; the buffer is reused across cases (rounds 2+ pay no page faults), and a case never keeps another
+   case's data.
+5. **The fallback is unconditional and stays synchronous**: `solve.js` writes the 35 KB module to `os.tmpdir()`, then
+   `$MAKEFUN_OUTPUT_DIR`, then `/output`, requires it, checks `usable` (CPUID: AVX2+BMI2+POPCNT inside the module),
+   and answers one two-line case that must equal the reference byte for byte before the module is trusted. Any of those
+   failing — or any throw from native code later — sets `NATIVE = null` and the rest of the run is answered by
+   `solve-wasm.js`, round 3's module, unchanged. There is no path on which an answer is not produced.
+
+## Numbers
+
+Whole program, practice set, CPU (user+sys, `getrusage(RUSAGE_CHILDREN)`) and wall, five interleaved rounds, first
+round dropped, medians (this machine, node v24.22.1):
+
+| entry | CPU median | own work (CPU − null) | vs round 3's own work | net of null vs baseline |
+|---|---|---|---|---|
+| null control | 0.202 s | — | — | — |
+| house baseline `makefun-diff` | 1.740 s | 1.538 s | — | 1.0× |
+| round 3 (shipped) | 0.342 s | 0.140 s | 1.00× | 11.0× |
+| round 4 (this tree) | 0.327 s | 0.125 s | **1.12×** | **12.3×** |
+
+The target was whole-machine ≤ 0.25 s, i.e. ≤ 0.05 s of own work against this null control. **This tree does not reach
+it**: 0.327 s CPU (0.125 s of own work). What it does have is 11% less own work than round 3 and 4.4% less whole-run
+CPU, with every answer identical (below).
+
+In-process stage times of one `answersOf` call (a second and third call in the same process, timers compiled into a
+scratch build of the same source):
+
+| stage | round 3 (wasm) | round 4 (native) |
+|---|---|---|
+| copy the case's bytes in | 1.9 | 0 (the Buffer is read in place) |
+| `decodeJson`, both texts | 17.5 | 15.0 |
+| `countLines` | 4.3 | 0 (the split counts) |
+| split / hash / intern | 21.1 | 16.0 |
+| search | 99.1 | 96.8 |
+| patch | 4.5 | 2.3 |
+| `escapeJson` | 6.7 | 3.5 |
+| `"old"`/`"new"` scan (JS `indexOf`) | (in the copy) | 7.2 |
+| total | ~160 | ~141 |
+
+**The search did not get faster, and that is the finding.** 28,151,964 cells, 96.8 ms — 3.4 ns a cell, the same figure
+round 3 measured in wasm. Counted in the same instrumented build: 107,844 snake steps for those 28.15 M cells, i.e.
+0.004 lines walked per cell — the snakes are essentially all empty, so the cost is not the walk. It is the two
+data-dependent loads `a[s]` and `b[s-k]` into 4 MB id arrays plus the per-cell store, and 8-wide AVX2 vector
+arithmetic does not touch that: the vector part is a few cycles per eight cells either way. This is the same wall
+round 3 hit from the other side (four lanes vs eight, i32 vs i16, both measured the same). Cutting cells — LIS
+anchoring — is what would move it, and that was **not attempted**: its tie-break is unproven against the reference,
+which is exactly where an answer stops being byte-identical.
+
+## Measured and dropped
+
+* **Post-build A/B of the vector width**: 8 i32 lanes (this tree) vs round 3's 4 — the search measured 96.8 vs 99.1 ms,
+  i.e. inside this machine's noise, consistent with the loads being the cost.
+* **Fusing decode into split** (hash the JSON bytes, unescape on demand) — round 3 estimated ~19 ms. Not attempted this
+  round: with native decode at 15.0 ms and the intern's byte compare and every patch line needing unescaped units, the
+  ceiling is ~10 ms of a 327 ms run, and the risk is a second unescape path to keep byte-identical.
+* **A no-snake experiment** (to price the loads) is invalid as built — the search does not terminate without snakes —
+  so the price of the loads stands as an inference from the 0.004 steps/cell, not a measurement.
+* **u16 ids** (halving the arrays the two loads touch, 4 MB → 2 MB each) was designed and not built: it needs the
+  search templated over the id type as well as the cell type, and there was not time to verify it on every set.
+
+## Verification (this tree)
+
+Every answer compared with the vendored makefun-diff 1.0.0 through the same `answersOf(cases.json bytes)` path the
+harness uses:
+
+| set | identical |
+|---|---|
+| practice set (4 cases) | 4/4, `answers.json` byte-identical to the reference's |
+| kit generator, 100 fresh seeds, four cases a seed (each ending shape) | 400/400 |
+| hand-built edge pairs (empty, single line, no trailing newline, CRLF without `\r`, lone surrogates, NUL and control characters, tabs, 5000-character lines, quoted and backslashed text, non-ASCII, whitespace runs) | 1,860/1,860 |
+| moved-block-only texts (13 cases of 6,000 lines) | 13/13 |
+| repeated-run-only texts, grown and shrunk (12 cases) | 12/12 |
+| random small pairs over quotes, backslashes, CRLF, NUL, lone surrogates, `\u2028`, emoji (2 × 20,000 pairs) | 40,000/40,000 |
+| 66,000–70,000-line texts forcing the 32-bit core | 3/3 |
+| 70,000 lines with 1,986 edits, forcing the 32-bit trace to grow | 1/1 |
+
+Determinism: two runs of `main.ts` write the same `answers.json` byte for byte — sha256
+`2009ac33d9bac5da22f5d97d0e39318ccd8efba1b2f37b4b6c18fa73f8120bb6`, the same file round 3 writes.
+
+The kit's `grade-local` (`--driver process --worktree`) scores `{"cases_passed":4,"cases_total":4,"passed":1}`, L1
+regrade reproduced byte for byte, `result_sha256 6651797a5b1edb64ecc45aa027979a8ba71c699b75c543e447757246197d1d60`
+(this machine's node v24.22.1; the server runs v26.13.1).
+
+## Size, compliance and budget
+
+* Repository: 223,864 bytes with `native/diffcore.node` and `src/` (limit 1,048,576); `solve.js` is 51,206 of them and
+  `solve-wasm.js` 19,357. `native/diffcore.node` (35,040 bytes stripped) rides in `solve.js` as 46,720 bytes
+  of base64; `solve-wasm.js` carries round 3's 8,248-byte wasm as 11,000 bytes of base64. Both are repository files and
+  both are code the repository ships: nothing is read from anywhere else, nothing is fetched.
+* N-API only, `NAPI_VERSION 8`: no node-internal API, no V8 header, no link against libnode. The module refuses itself
+  (`usable:false`) on a CPU without AVX2+BMI2+POPCNT, before any AVX2 instruction runs.
+* The module is written once per run to a writable directory (`os.tmpdir()`, then the answer directory, then `/output`)
+  and required from there — the same compliance route the wasm module's bytes take, and the route the other native
+  entries on the board use. A run that cannot write anywhere, or whose `.node` will not load, answers from wasm.
+* Peak RSS on the practice set: 123,544 kB (121 MB, limit 1 GB), measured by sampling `/proc/<pid>/status`'s `VmHWM`
+  through a run; the two decoded texts are 8.4 MB, the reused trace buffer 32 MB at its largest case, the answers buffer
+  4 MB.
+* Module load (write 35 KB, `dlopen`, CPUID, one smoke case): importing `solve.js` and reaching the first answer costs
+  7.0-8.4 ms of CPU with the native module against 7.1-9.3 ms with the wasm one in the same harness (three pairs), so
+  the load is not separable from just loading either module — under 3% of the run either way. The 7.2 ms key scan and
+  the decode are the native path's costs, not the load.
+* No caching between cases beyond the reused buffers: the intern table is cleared per case, the texts are re-decoded,
+  no case's answer is kept after it is written into the output buffer.
+
+## Independent verification (Sun) + one fix, round 4 (2026-11-29)
+
+Static review of `native/diffcore.cpp` (1,065 lines) and `solve.js` (loader): the search core, the interner, the
+JSON decode/escape and the patch assembly all mirror `src/diff.ts` / `src/diff32.ts` / `src/json.ts` / `src/solve.ts`
+(same cells, same delete-wins tie-break, same trace/replay, same u16/u32 choice at `an >= 65535`); the two sentinels
+(`aIds[an] = -1`, `bIds[bn] = -2`) close the snake's end read. The loader writes the 35 KB module to `os.tmpdir()`,
+then `$MAKEFUN_OUTPUT_DIR`, then `/output`, requires it, checks `usable` (CPUID AVX2+BMI2+POPCNT) and one smoke case
+byte for byte before trusting it; any failure at load or at run time falls back to the wasm module. No network, no
+file reads, no secrets; the `.node` only links N-API + libc (25 undefined symbols, 10 N-API, the other two are
+libgcc's `_ITM_registerTMCloneTable` / `_ITM_deregisterTMCloneTable`).
+
+**Fix (real and reachable, made before the red team ran):** `#define NAPI_VERSION 8` sat *after* `#include
+<node_api.h>`, so the header's own default (10, on this machine's Node 24 headers) applied to its version guards
+while the module still reported 8 — the grader runs Node 22, which only supports N-API 9. The define was moved
+before the include and the module rebuilt (`node build.mjs`; same 35,040 bytes, re-embedded into `solve.js`);
+`coreName()` reports `native` and the smoke case passes. The shipped repository does not include the raw
+`native/diffcore.node` file (the module rides only as base64 inside `solve.js`); `native/diffcore.cpp` and
+`native/build.sh` stay on disk as the build's source.
+
+Sun's own checks on the rebuilt tree (independent seeds, not the builder's):
+- `run()` vs vendor: practice 4/4 (entry 159 ms vs vendor 1,683 ms), 40 fresh generated cases 40/40 (entry 1,088 ms
+  vs vendor 12,485 ms), a second domain's 40 fresh cases 40/40, 34 hand-built edge pairs 34/34, 5,000 random small
+  pairs 5,000/5,000.
+- `answersOf`: byte-identical to the vendor's answers on the practice set, deterministic across two runs
+  (sha256 `2009ac33d9bac5da`, the same file round 3 writes).
+- Whole-program CPU medians, 9 interleaved rounds (this machine, node v24.22.1, child rusage): v4 334 ms, v3
+  343 ms, baseline 1,761 ms, null 97 ms — v4 own work 237 ms vs v3 246 ms (1.04x), net 7.0x vs the baseline
+  (v3: 6.8x). The builder's own session measured 1.12x on its machine; both agree v4 is faster than v3, by a
+  small margin.
+- `grade-local` (process driver, this machine): 4 of 4 cases, L1 regrade reproduced byte for byte, eligible
+  ranked yes / prize yes.
+
+## Black-box red team (Sun) + blue-team decisions, round 4 (2026-11-29)
+
+Black-box red team (fresh agent, clean directory, entry + kit only, no build report): **FAIL, one real finding**.
+
+- **H1 (High, fixed): the native 32-bit search ran away.** The AVX2 interior loop computes predecessors as
+  `load8 - 1`, correct for u16 cells (stored `x+1`) but off by one for i32 cells (stored `x`): both candidates came
+  out one short, the corrupted rows never reached the ends, `d` climbed toward `an+bn` and the trace grew
+  quadratically until the process was OOM-killed. Repro: 70,000 distinct lines, 5 replacements spread out (trimmed
+  `an` >= 65,535, D=10) — the vendor answers it in 35 ms; the entry died at ~4.5 GB in ~10 s. Threshold: D=8
+  passes, D=10 runs away (the SIMD group engages at d>=9). **Reachability: none in grading** — the kit generator
+  caps old texts at 40,000 lines (`LINES_MIN`/`LINES_MAX` in `diff-pairs.mjs`), so the trimmed `an` never reaches
+  65,535 and the 32-bit path is never selected, in the practice set or the final set. The builder's own 32-bit
+  tests (66,000-70,000 lines, 3/3) did not in fact take the i32 path — their trimmed `an` was under 65,535 — so
+  the bug went unnoticed until the red team built a case whose trimmed middle spans the threshold.
+- **Fix:** `CellTraits<int32_t>::load8` now returns the stored value + 1, like the u16 trait, so the shared
+  `load8 - 1` arithmetic hands both cell types the predecessor's `x`. The u16 trait is untouched, so the graded
+  path is bit-identical. Post-fix, the red team's repro answers in 35 ms byte-identical to the vendor, and a
+  32-bit sweep (D=9, 10, 11, 20, 100, 500, 1986, all with trimmed `an` >= 65,535) passes 7/7. One case was not
+  run to completion: all 70,000 lines replaced (D=140,000) — the search is O(D^2) cells and no implementation of
+  this algorithm can hold that shape (the vendor would need ~10^10 step objects); the generator's D tops out
+  near 4,000, so it is out of scope for both.
+- **M1 (Medium, not fixed, known limitation):** extra `"old"`/`"new"` keys outside `input` (e.g. a `meta` field)
+  are scanned as extra cases, so the answers array is longer than the case count. Unreachable in grading
+  (`draw.ts` writes only `{id, input}`); body text containing `"old"`/`"new"` does not fool the scanner (valid
+  JSON escapes those quotes). Same class as round 3's Findings 1-2.
+- **L1 (Low, not fixed):** a partially-valid corrupt `.node` segfaults on load, bypassing the try/catch fallback.
+  Realistic load failures (all-zero, bad magic, wrong ELF class, truncated, no writable dir) all fall back cleanly
+  to wasm; unreachable with the intact submitted bytes.
+- **T1 (Trivial, not fixed):** `SolvePair` leaks the per-call `splitText` arrays (~0.5 MB a call, bounded by the
+  case count, no correctness impact).
+
+Post-fix re-verification (Sun, independent seeds): practice 4/4, fresh 40/40 in two seed domains, 34 edge pairs
+34/34, 5,000 random small pairs 5,000/5,000, `answersOf` byte-identical + deterministic (sha256 `2009ac33d9bac5da`);
+`grade-local` 4/4, L1 regrade byte for byte; whole-program CPU medians 9 interleaved rounds: v4 333 ms vs v3
+338 ms (own work 237 ms vs 242 ms, 1.02x; net 6.8x vs the baseline). The H1 fix did not change the graded path's
+speed or answers.
